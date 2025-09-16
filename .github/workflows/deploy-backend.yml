@@ -1,0 +1,161 @@
+name: Deploy Backend (Manual, RFP)
+
+on:
+  workflow_dispatch:
+    inputs:
+      workspace:
+        description: "Terraform workspace (dev/prod/etc)"
+        required: true
+        default: "dev"
+      container_name:
+        description: "Blob container for packages"
+        required: true
+        default: "packages"
+      package_name:
+        description: "Zip file name"
+        required: true
+        default: "backend.zip"
+      sas_hours_valid:
+        description: "SAS validity (hours)"
+        required: true
+        default: "24"
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  # Azure OIDC
+  AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  AZURE_TENANT_ID:       ${{ secrets.AZURE_TENANT_ID }}
+  AZURE_CLIENT_ID:       ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID:       ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID:       ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+  # Remote state
+  TF_STATE_RG:        ${{ secrets.TF_STATE_RG }}
+  TF_STATE_STORAGE:   ${{ secrets.TF_STATE_STORAGE }}
+  TF_STATE_CONTAINER: ${{ secrets.TF_STATE_CONTAINER }}
+
+  # App config (non-secret vars; put them in Actions "Variables" or tweak as needed)
+  AZURE_SEARCH_ENDPOINT:    ${{ vars.AZURE_SEARCH_ENDPOINT }}
+  AZURE_SEARCH_INDEX:       ${{ vars.AZURE_SEARCH_INDEX || 'docs' }}
+  COSMOS_DB_ACCOUNT:        ${{ vars.COSMOS_DB_ACCOUNT }}
+  COSMOS_DB_DBNAME:         ${{ vars.COSMOS_DB_DBNAME || 'chat' }}
+  COSMOS_DB_CONTAINER:      ${{ vars.COSMOS_DB_CONTAINER || 'messages' }}
+  STORAGE_ACCOUNT_NAME_FOR_APP: ${{ vars.STORAGE_ACCOUNT_NAME }} # used by the app itself, not the package host
+  AZURE_OPENAI_ENDPOINT:    ${{ vars.AZURE_OPENAI_ENDPOINT }}
+  AZURE_OPENAI_DEPLOYMENT:  ${{ vars.AZURE_OPENAI_DEPLOYMENT || 'gpt-4o-mini' }}
+  AZURE_OPENAI_API_VERSION: ${{ vars.AZURE_OPENAI_API_VERSION || '2024-02-15-preview' }}
+
+  # Secrets (optional)
+  AZURE_OPENAI_API_KEY:           ${{ secrets.AZURE_OPENAI_API_KEY }}
+  APPLICATIONINSIGHTS_CONNECTION: ${{ secrets.APPLICATIONINSIGHTS_CONNECTION_STRING }}
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build backend zip (vendor deps)
+        run: |
+          cd src/backend
+          python -m pip install --upgrade pip
+          python -m pip install -r app/requirements.txt -t package
+          cp -R app package/
+          cd package
+          zip -r ../../${{ github.event.inputs.package_name }} .
+          cd ../..
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ env.AZURE_CLIENT_ID }}
+          tenant-id: ${{ env.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Load Terraform outputs (names) for this workspace
+        id: tfout
+        working-directory: infra/terraform
+        run: |
+          terraform init \
+            -backend-config="resource_group_name=${TF_STATE_RG}" \
+            -backend-config="storage_account_name=${TF_STATE_STORAGE}" \
+            -backend-config="container_name=${TF_STATE_CONTAINER}" \
+            -backend-config="key=${{ github.event.repository }}-${{ github.event.inputs.workspace }}.tfstate"
+          terraform workspace select "${{ github.event.inputs.workspace }}" || terraform workspace new "${{ github.event.inputs.workspace }}"
+          OUT=$(terraform output -json)
+          echo "$OUT" | jq
+          # Adjust keys if your module names differ:
+          echo "WEBAPP_NAME=$(echo "$OUT" | jq -r '.webapp_name.value')" >> $GITHUB_OUTPUT
+          echo "STATE_RG=$(echo "$OUT" | jq -r '.resource_group_name.value')" >> $GITHUB_OUTPUT
+          echo "PKG_STORAGE_ACCOUNT=$(echo "$OUT" | jq -r '.package_storage_account_name.value // empty')" >> $GITHUB_OUTPUT
+          echo "APP_INSIGHTS_CONN=$(echo "$OUT" | jq -r '.app_insights_connection_string.value // empty')" >> $GITHUB_OUTPUT
+
+      - name: Pick storage to host the package
+        id: pickstg
+        run: |
+          if [ -n "${{ steps.tfout.outputs.PKG_STORAGE_ACCOUNT }}" ]; then
+            echo "STG=${{ steps.tfout.outputs.PKG_STORAGE_ACCOUNT }}" >> $GITHUB_OUTPUT
+          else
+            # fallback: use TF var/secret or the app's storage if you prefer
+            echo "STG=${{ vars.PACKAGE_STORAGE_ACCOUNT || 'aichatpackagestg' }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Upload package to Storage & set WEBSITE_RUN_FROM_PACKAGE
+        id: rfp
+        uses: azure/CLI@v2
+        with:
+          inlineScript: |
+            RG="${{ steps.tfout.outputs.STATE_RG }}"
+            APP="${{ steps.tfout.outputs.WEBAPP_NAME }}"
+            SA="${{ steps.pickstg.outputs.STG }}"
+            CN="${{ github.event.inputs.container_name }}"
+            PKG="${{ github.event.inputs.package_name }}"
+            HOURS=${{ github.event.inputs.sas_hours_valid }}
+
+            az storage container create --name "$CN" --account-name "$SA" --auth-mode login >/dev/null
+            az storage blob upload --account-name "$SA" --container-name "$CN" --name "$PKG" --file "${PKG}" --overwrite --auth-mode login
+
+            EXP=$(date -u -d "+$HOURS hour" '+%Y-%m-%dT%H:%MZ')
+            SAS=$(az storage blob generate-sas --account-name "$SA" --container-name "$CN" --name "$PKG" --permissions r --expiry "$EXP" --https-only --auth-mode login -o tsv)
+            URL="https://${SA}.blob.core.windows.net/${CN}/${PKG}?${SAS}"
+
+            # Runtime + startup
+            az webapp config set -g "$RG" -n "$APP" --linux-fx-version "PYTHON|3.11"
+            az webapp config appsettings set -g "$RG" -n "$APP" --settings \
+              WEBSITES_PORT=8000 \
+              WEBSITE_RUN_FROM_PACKAGE="$URL" \
+              SCM_DO_BUILD_DURING_DEPLOYMENT=0 \
+              APPLICATIONINSIGHTS_CONNECTION_STRING="${{ env.APPLICATIONINSIGHTS_CONNECTION || steps.tfout.outputs.APP_INSIGHTS_CONN }}" \
+              AZURE_SEARCH_ENDPOINT='${{ env.AZURE_SEARCH_ENDPOINT }}' \
+              AZURE_SEARCH_INDEX='${{ env.AZURE_SEARCH_INDEX }}' \
+              COSMOS_DB_ACCOUNT='${{ env.COSMOS_DB_ACCOUNT }}' \
+              COSMOS_DB_DBNAME='${{ env.COSMOS_DB_DBNAME }}' \
+              COSMOS_DB_CONTAINER='${{ env.COSMOS_DB_CONTAINER }}' \
+              STORAGE_ACCOUNT_NAME='${{ env.STORAGE_ACCOUNT_NAME_FOR_APP }}' \
+              AZURE_OPENAI_ENDPOINT='${{ env.AZURE_OPENAI_ENDPOINT }}' \
+              AZURE_OPENAI_DEPLOYMENT='${{ env.AZURE_OPENAI_DEPLOYMENT }}' \
+              AZURE_OPENAI_API_VERSION='${{ env.AZURE_OPENAI_API_VERSION }}' \
+              AZURE_OPENAI_API_KEY='${{ env.AZURE_OPENAI_API_KEY }}'
+
+            az webapp config set -g "$RG" -n "$APP" --startup-file "python -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
+            az webapp restart -g "$RG" -n "$APP"
+
+      - name: Show site state (best-effort)
+        uses: azure/CLI@v2
+        with:
+          inlineScript: |
+            RG="${{ steps.tfout.outputs.STATE_RG }}"
+            APP="${{ steps.tfout.outputs.WEBAPP_NAME }}"
+            az webapp show -g "$RG" -n "$APP" --query "[name,state,hostNames]" -o tsv

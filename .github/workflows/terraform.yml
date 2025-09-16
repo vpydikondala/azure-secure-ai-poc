@@ -1,0 +1,106 @@
+name: Terraform (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      workspace:
+        description: "Terraform workspace (e.g., dev, prod)"
+        required: true
+        default: "dev"
+      action:
+        description: "What to run"
+        required: true
+        type: choice
+        options: [plan, apply]
+        default: plan
+      var_file:
+        description: "Relative tfvars file (optional), e.g. infra/terraform/dev.tfvars"
+        required: false
+        default: ""
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  # Azure IDs for OIDC auth
+  AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  AZURE_TENANT_ID:       ${{ secrets.AZURE_TENANT_ID }}
+  AZURE_CLIENT_ID:       ${{ secrets.AZURE_CLIENT_ID }}
+
+  # Terraform AzureRM provider uses these env vars for OIDC
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID:       ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID:       ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+  # Remote state backend (Storage)
+  TF_STATE_RG:        ${{ secrets.TF_STATE_RG }}
+  TF_STATE_STORAGE:   ${{ secrets.TF_STATE_STORAGE }}
+  TF_STATE_CONTAINER: ${{ secrets.TF_STATE_CONTAINER }}
+
+jobs:
+  tf:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ env.AZURE_CLIENT_ID }}
+          tenant-id: ${{ env.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.7.5
+
+      - name: Terraform Init (remote state)
+        run: |
+          terraform init \
+            -backend-config="resource_group_name=${TF_STATE_RG}" \
+            -backend-config="storage_account_name=${TF_STATE_STORAGE}" \
+            -backend-config="container_name=${TF_STATE_CONTAINER}" \
+            -backend-config="key=${{ github.event.repository }}-${{ github.event.inputs.workspace }}.tfstate"
+
+      - name: Select/Create workspace
+        run: |
+          terraform workspace list | grep -q " ${{ github.event.inputs.workspace }}$" \
+            && terraform workspace select "${{ github.event.inputs.workspace }}" \
+            || terraform workspace new "${{ github.event.inputs.workspace }}"
+
+      - name: Terraform Validate + Fmt
+        run: |
+          terraform fmt -check
+          terraform validate
+
+      - name: Terraform Plan
+        if: ${{ github.event.inputs.action == 'plan' }}
+        run: |
+          if [ -n "${{ github.event.inputs.var_file }}" ]; then
+            terraform plan -input=false -out=tfplan -var-file="${{ github.event.inputs.var_file }}"
+          else
+            terraform plan -input=false -out=tfplan
+          fi
+        # Upload plan artifact (optional)
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event.inputs.action == 'plan' }}
+        with:
+          name: tfplan
+          path: infra/terraform/tfplan
+
+      - name: Terraform Apply
+        if: ${{ github.event.inputs.action == 'apply' }}
+        run: |
+          if [ -n "${{ github.event.inputs.var_file }}" ]; then
+            terraform apply -auto-approve -input=false -var-file="${{ github.event.inputs.var_file }}"
+          else
+            terraform apply -auto-approve -input=false
+          fi
